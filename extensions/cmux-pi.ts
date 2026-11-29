@@ -11,6 +11,8 @@ import {
 	buildPiCommand,
 	formatTabTitle,
 	getCallerInfo,
+	openLocalCommandSurface,
+	resolveLiveCaller,
 	openCommandInNewSplit,
 	openCommandInNewTab,
 	openCommandInNewWorkspace,
@@ -64,6 +66,13 @@ export function describePiPlacement(placement: PiPlacement): string {
 	return placement === "workspace" ? "sidebar workspace" : placement === "tab" ? "tab" : `${placement} split`;
 }
 
+async function protectedCaller(pi: ExtensionAPI, placement: PiPlacement) {
+	if (placement !== "workspace") return resolveLiveCaller(pi);
+	const identified = await getCallerInfo(pi);
+	if (!identified.ok) throw new Error(identified.error);
+	return identified.caller;
+}
+
 // The optional check must be side-effect-free: helpers repeat it at dispatch boundaries.
 export async function openPiSession(pi: ExtensionAPI, cwd: string, options: PiLaunchOptions, fallbackTitle = "Pi", beforeLaunch?: (seed: Bootstrap | undefined) => void) {
 	validatePiLaunchOptions(options);
@@ -73,11 +82,10 @@ export async function openPiSession(pi: ExtensionAPI, cwd: string, options: PiLa
 		if (launch.ticket && placement === "workspace") throw new Error("SSH Pi workspace creation is unsupported; request a local tab or split");
 		if (launch.ticket && options.role === "continue") throw new Error("SSH handoffs are unsupported");
 		launch.check();
-		const protectedLaunch = !!getSshTargetRuntime(pi);
-		if (protectedLaunch) {
-			const caller = await getCallerInfo(pi); launch.check();
-			if (!caller.ok) throw new Error(caller.error);
-			await assertLocalWorkspace(pi, caller.caller); launch.check();
+		const caller = getSshTargetRuntime(pi) ? await protectedCaller(pi, placement) : undefined;
+		if (caller) {
+			launch.check();
+			await assertLocalWorkspace(pi, caller); launch.check();
 		}
 		// SSH launches must not probe the local repository for remote task context.
 		const project = launch.ticket ? basename(launch.ticket.target.remoteCwd) || fallbackTitle : await getProjectName(pi, cwd);
@@ -97,14 +105,15 @@ export async function openPiSession(pi: ExtensionAPI, cwd: string, options: PiLa
 		const command = withSshLaunchEnvironment(buildPiCommand(cwd, { ...options, orientationBootstrap: seed && encodeBootstrap(seed), provider: options.provider?.trim(), model: options.model?.trim() }),
 			launch.ticket ? encodeSshLaunch(launch.ticket, options.sessionFile) : undefined);
 		const focus = options.focus ?? true;
-		const protectedOptions = protectedLaunch ? { localOnly: true, beforeEffect: async (source: Parameters<typeof assertLocalWorkspace>[1]) => {
-			checkLaunch(); await assertLocalWorkspace(pi, source); checkLaunch();
-		} } : {};
+		const surfaceOptions = { tabTitle: title, focus, checkLaunch };
 		const result = placement === "workspace"
 			? await openCommandInNewWorkspace(pi, cwd, command, { title, workspaceTitle, focus, checkLaunch })
-			: placement === "tab"
-				? await openCommandInNewTab(pi, command, { tabTitle: title, focus, checkLaunch, ...protectedOptions })
-				: await openCommandInNewSplit(pi, placement, command, { tabTitle: title, focus, checkLaunch, ...protectedOptions });
+			: caller
+				? await openLocalCommandSurface(pi, await resolveLiveCaller(pi, caller.surface_id), placement, command, {
+					...surfaceOptions, beforeEffect: source => assertLocalWorkspace(pi, source),
+				})
+				: placement === "tab" ? await openCommandInNewTab(pi, command, surfaceOptions)
+					: await openCommandInNewSplit(pi, placement, command, surfaceOptions);
 		// Record exact created children before later checks can report an uncertain outcome.
 		if (result.ok) rememberChildConversation(pi, seed, result.created?.surface_id, placement);
 		if (result.ok && launch.ticket) {

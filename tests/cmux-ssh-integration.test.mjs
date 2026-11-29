@@ -14,6 +14,7 @@ import { OpenSshTransport, shellQuote } from "../lib/ssh/transport.ts";
 import { SSH_LAUNCH_ENV } from "../lib/ssh/launch.ts";
 
 const ids = { window_id: "11111111-1111-4111-8111-111111111111", workspace_id: "22222222-2222-4222-8222-222222222222", pane_id: "33333333-3333-4333-8333-333333333333", surface_id: "44444444-4444-4444-8444-444444444444" };
+process.env.CMUX_SURFACE_ID = ids.surface_id;
 function fixture(t, opts = {}) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "cmux-ssh-e2e-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -41,6 +42,8 @@ function fixture(t, opts = {}) {
 			assert.equal(file, "cmux");
 			let payload = {};
 			if (args.includes("identify")) payload = { caller: { ...ids, window_ref: "window:1", workspace_ref: "workspace:1", pane_ref: "pane:1", surface_ref: "surface:1" } };
+			else if (args.includes("tree")) payload = { windows: [{ id: ids.window_id, workspaces: [{ id: ids.workspace_id,
+				panes: [{ id: ids.pane_id, surfaces: [{ id: ids.surface_id, type: "terminal" }] }] }] }] };
 			else if (args.includes("system.capabilities")) payload = { methods: ["surface.create", "surface.split"] };
 			else if (args.includes("workspace.list")) payload = { workspaces: [{ id: ids.workspace_id, remote: opts.remoteWorkspace ?? { enabled: false } }] };
 			else if (args.includes("surface.create") || args.includes("surface.split")) {

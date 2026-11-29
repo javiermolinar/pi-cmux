@@ -91,6 +91,8 @@ Explicit placement always wins, including a separate workspace for a reviewer. R
 
 ### Pi startup guard
 
+For protected tab and split launches, Pi locates the caller’s terminal across all cmux windows and checks that its current workspace is local. Moving the terminal or focusing another window does not redirect the launch. If the caller or its locality cannot be verified, Pi creates nothing.
+
 `cmux_start_pi` distinguishes creation, command dispatch, and observed Pi startup. After a confirmed launch dispatch, it checks the exact returned surface UUID for the launched conversation’s live orientation binding for up to 10 seconds.
 
 - `details.startup.state: "bound"` means that exact Pi conversation published a live binding. It does not confirm prompt processing, task readiness, or completion.

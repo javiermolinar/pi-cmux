@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { basename, delimiter, dirname, resolve } from "node:path";
 import { uuid } from "../lib/orientation/state.ts";
+import { locateTerminal } from "../lib/orientation/navigation.ts";
 import { prepareLaunchCommand } from "../lib/launch-command.ts";
 
 const CMUX_TIMEOUT_MS = 5000;
@@ -291,6 +292,21 @@ export async function getCallerInfo(pi: ExtensionAPI, signal?: AbortSignal): Pro
 	};
 }
 
+/** A surface keeps its UUID when moved; launch-time workspace and pane coordinates do not. */
+export async function resolveLiveCaller(pi: ExtensionAPI, anchor = process.env.CMUX_SURFACE_ID): Promise<CmuxCallerContext> {
+	if (anchor === undefined) {
+		const identified = await getCallerInfo(pi);
+		if (!identified.ok) throw new Error(identified.error);
+		anchor = identified.caller.surface_id;
+	}
+	const surfaceId = uuid(anchor);
+	if (!surfaceId) throw new Error("Missing exact cmux caller surface UUID");
+	const tree = await execCmux(pi, ["--json", "--id-format", "both", "tree", "--all"]);
+	if (!tree.ok || tree.stdout.length > 5_000_000) throw new Error("Cannot verify cmux caller topology");
+	const { target, ...refs } = locateTerminal(parseJson(tree.stdout), surfaceId);
+	return { ...refs, window_id: target.windowId, workspace_id: target.workspaceId, pane_id: target.paneId, surface_id: surfaceId };
+}
+
 async function listPanes(pi: ExtensionAPI, workspaceRef: string): Promise<{ ok: true; panes: CmuxPaneInfo[] } | { ok: false; error: string }> {
 	const result = await execCmux(pi, ["--json", "list-panes", "--workspace", workspaceRef]);
 	if (!result.ok) {
@@ -456,7 +472,7 @@ export async function openCommandInNewWorkspace(
 	return { ok: true, workspaceRef, surfaceRef, source: callerResult.caller, created: createdIds(result.stdout) };
 }
 
-async function openLocalCommandSurface(
+export async function openLocalCommandSurface(
 	pi: ExtensionAPI, source: CmuxCallerContext, placement: SplitDirection | "tab", command: string,
 	options: OpenCommandInNewSplitOptions,
 ): Promise<CommandOpenResult> {
