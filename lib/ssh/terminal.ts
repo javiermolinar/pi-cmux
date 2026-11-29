@@ -36,16 +36,17 @@ export function buildRemoteHelperCommand(target: SshTarget, command: string): st
 /** Unknown/missing/remote-owned workspace evidence is unsupported, not a request
  * to silently open another workspace or wrap an already remote surface in SSH. */
 export async function assertLocalWorkspace(pi: ExtensionAPI, source: CmuxCallerContext): Promise<void> {
-	const workspaceId = uuid(source.workspace_id);
-	if (!workspaceId) throw new Error("Locality verification requires an exact workspace UUID");
-	const response = await execCmux(pi, ["--json", "rpc", "workspace.list", "{}"]);
+	const windowId = uuid(source.window_id), workspaceId = uuid(source.workspace_id);
+	if (!windowId || !workspaceId) throw new Error("Locality verification requires exact window and workspace UUIDs");
+	const response = await execCmux(pi, ["--json", "rpc", "workspace.list", JSON.stringify({ window_id: windowId })]);
 	if (!response.ok || response.stdout.length > 1_048_576) throw new Error("Cannot verify cmux workspace locality");
 	let rows: unknown;
 	try { rows = JSON.parse(response.stdout).workspaces; } catch { /* fail below */ }
 	if (!Array.isArray(rows) || rows.length > 256) throw new Error("Cannot verify cmux workspace locality");
 	const matches = rows.filter(row => row && typeof row === "object"
 		&& (uuid(row.id) === workspaceId || uuid(row.workspace_id) === workspaceId));
-	if (matches.length !== 1) throw new Error("cmux workspace association is stale or ambiguous");
+	if (!matches.length) throw new Error("cmux caller workspace not found in its window");
+	if (matches.length > 1) throw new Error("cmux caller workspace is ambiguous in its window");
 	const remote = matches[0].remote;
 	if (!remote || typeof remote !== "object" || remote.enabled !== false || remote.connected === true
 		|| (remote.transport != null && remote.transport !== "local") || remote.backend != null) {

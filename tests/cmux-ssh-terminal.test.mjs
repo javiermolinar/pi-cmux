@@ -31,6 +31,8 @@ function harness(options = {}) {
 			assert.equal(file, "cmux");
 			let payload = {};
 			if (args.includes("identify")) payload = { caller: source };
+			else if (args.includes("tree")) payload = { windows: [{ id: windowId, workspaces: [{ id: workspaceId,
+				panes: [{ id: paneId, surfaces: [{ id: surfaceId, type: "terminal" }] }] }] }] };
 			else if (args.includes("system.capabilities")) payload = { methods: options.missingCapabilities ? [] : ["surface.create", "surface.split"] };
 			else if (args.includes("workspace.list")) {
 				await options.beforeStatus?.();

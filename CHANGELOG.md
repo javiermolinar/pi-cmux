@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Protected Pi tab and split launches now follow the caller's terminal if it moves to another pane, workspace, or window. They check locality in that window rather than relying on focus, and distinguish missing workspace evidence from duplicate matches.
+
 ## [0.6.0] - 2026-11-03
 
 ### Fixed

@@ -18,6 +18,11 @@ const paneId = "44444444-4444-4444-8444-444444444444";
 const newSurface = "55555555-5555-4555-8555-555555555555";
 const newPane = "66666666-6666-4666-8666-666666666666";
 const target = { destination: "fixture-alias", remoteCwd: "/remote ' $HOME $(do-not-run) café" };
+// The runner may itself be inside cmux; only the synthetic caller belongs to these tests.
+process.env.CMUX_SURFACE_ID = surfaceId;
+function callerWindow(window = windowId, workspace = workspaceId, pane = paneId) {
+	return { id: window, workspaces: [{ id: workspace, panes: [{ id: pane, surfaces: [{ id: surfaceId, type: "terminal" }] }] }] };
+}
 function harness(options = {}) {
 	const calls = [], tools = new Map(), commands = new Map(), handlers = new Map(), entries = [], notices = [];
 	let session = options.session ?? "parent", branch = options.branch ?? [];
@@ -38,12 +43,18 @@ function harness(options = {}) {
 			assert.equal(file, "cmux", "no SSH or zoxide subprocess allowed");
 			let payload = {};
 			if (args.includes("identify")) payload = { caller: source };
-			else if (args.includes("system.capabilities")) payload = { methods: options.noCapabilities ? [] : ["surface.create", "surface.split"] };
-			else if (args.includes("workspace.list")) payload = options.workspacePayload ?? { workspaces: [{ id: workspaceId, remote: { enabled: false } }] };
+			else if (args.includes("tree")) {
+				assert.ok(args.includes("--all"));
+				payload = { windows: options.windows ?? [callerWindow()] };
+			} else if (args.includes("system.capabilities")) payload = { methods: options.noCapabilities ? [] : ["surface.create", "surface.split"] };
+			else if (args.includes("workspace.list")) {
+				const inWindow = JSON.parse(args.at(-1)).window_id === (options.liveWindow ?? windowId);
+				payload = inWindow ? options.workspacePayload ?? { workspaces: [{ id: options.liveWorkspace ?? workspaceId, remote: { enabled: false } }] } : { workspaces: [] };
+			}
 			else if (args.includes("surface.create") || args.includes("surface.split")) {
 				const p = JSON.parse(args.at(-1));
-				payload = options.created ?? { window_id: windowId, workspace_id: workspaceId, surface_id: newSurface,
-					pane_id: p.direction ? newPane : paneId, surface_ref: "surface:2", type: "terminal" };
+				payload = options.created ?? { window_id: p.window_id, workspace_id: p.workspace_id, surface_id: newSurface,
+					pane_id: p.direction ? newPane : p.pane_id, surface_ref: "surface:2", type: "terminal" };
 			} else if (args.includes("list-panes")) payload = { panes: [] };
 			else if (args.includes("new-surface") || args.includes("new-split")) payload = { surface_id: newSurface, surface_ref: "surface:2" };
 			else assert.ok(args.includes("rename-tab") || args.includes("respawn-pane"), `unexpected ${args.join(" ")}`);
@@ -118,6 +129,90 @@ test("fresh/related/review/resumed SSH Pi stays local and child selection is onl
 		assert.throws(() => child.runtime.captureDispatch(), /not ready/);
 		assert.equal(child.calls.length, 0); assert.equal(child.entries.at(-1).data.sessionId, "child");
 		assert.equal(h.runtime.snapshot().state, "ready"); assert.equal(h.ctx.cwd, "/local/project");
+	}
+});
+
+test("protected tab and split use the caller's live location, not the focused window or launch-time coordinates", async () => {
+	const liveWindow = randomUUID(), liveWorkspace = randomUUID(), livePane = randomUUID();
+	const windows = [{ id: windowId, active: true, workspaces: [] }, callerWindow(liveWindow, liveWorkspace, livePane)];
+	for (const placement of ["tab", "right"]) {
+		const h = harness({ windows, liveWindow, liveWorkspace });
+		const result = await openPiSession(h.pi, h.ctx.cwd, { placement, focus: false });
+		assert.equal(result.ok, true);
+		assert.deepEqual(h.created().map(({ args }) => {
+			const { initial_command, ...params } = JSON.parse(args.at(-1));
+			return params;
+		}), [{ window_id: liveWindow, workspace_id: liveWorkspace, surface_id: surfaceId,
+			...(placement === "tab" ? { pane_id: livePane } : { direction: placement }), type: "terminal", focus: false, remote_context: "local" }]);
+		assert.equal(result.source.pane_id, livePane);
+	}
+});
+
+test("without a surface environment variable, only identify's caller anchors the lookup", async t => {
+	delete process.env.CMUX_SURFACE_ID;
+	t.after(() => { process.env.CMUX_SURFACE_ID = surfaceId; });
+	const h = harness();
+	const result = await openPiSession(h.pi, h.ctx.cwd, { placement: "tab" });
+	assert.equal(result.source.surface_id, surfaceId);
+	assert.equal(h.created().length, 1);
+});
+
+test("a caller lost between preflight and dispatch is not launched into its old pane", async () => {
+	const windows = [callerWindow()];
+	const h = harness({ windows, onExec(file) { if (file === "git") windows.length = 0; } });
+	await assert.rejects(openPiSession(h.pi, h.ctx.cwd, { placement: "tab" }), /closed or inaccessible/);
+	assert.deepEqual(h.created(), []);
+});
+
+test("a move during capability discovery uses the new workspace's locality and pane", async () => {
+	const liveWindow = randomUUID(), liveWorkspace = randomUUID(), livePane = randomUUID();
+	const options = { windows: [callerWindow()], onExec(_file, args) {
+		if (args.includes("system.capabilities")) {
+			options.windows = [callerWindow(liveWindow, liveWorkspace, livePane)];
+			Object.assign(options, { liveWindow, liveWorkspace });
+		}
+	} };
+	const h = harness(options);
+	await openPiSession(h.pi, h.ctx.cwd, { placement: "tab" });
+	assert.deepEqual(h.created().map(({ args }) => JSON.parse(args.at(-1)).pane_id), [livePane]);
+	assert.deepEqual(h.calls.filter(({ args }) => args.includes("workspace.list"))
+		.map(({ args }) => JSON.parse(args.at(-1)).window_id), [windowId, liveWindow]);
+});
+
+test("dispatch follows a pane move but refuses a closed caller or unverified workspace after the final locality check", async () => {
+	const livePane = randomUUID();
+	for (const [windows, refusal] of [
+		[[callerWindow(windowId, workspaceId, livePane)], undefined],
+		[[], /closed or inaccessible/],
+		[[callerWindow(windowId, randomUUID(), livePane)], /workspace changed/i],
+	]) {
+		let dispatch = false;
+		const options = { windows: [callerWindow()], onExec(_file, args) {
+			if (args.includes("system.capabilities")) dispatch = true;
+			if (dispatch && args.includes("workspace.list")) options.windows = windows;
+		} };
+		const h = harness(options);
+		const result = openPiSession(h.pi, h.ctx.cwd, { placement: "tab" });
+		if (refusal) {
+			await assert.rejects(result, refusal);
+			assert.deepEqual(h.created(), []);
+		} else {
+			await result;
+			assert.deepEqual(h.created().map(({ args }) => JSON.parse(args.at(-1)).pane_id), [livePane]);
+		}
+	}
+});
+
+test("missing and ambiguous caller evidence refuse before creation", async () => {
+	for (const [options, error] of [
+		[{ windows: [] }, /closed|missing|not found/i],
+		[{ windows: [callerWindow(), callerWindow(randomUUID(), randomUUID(), randomUUID())] }, /ambiguous/i],
+		[{ workspacePayload: { workspaces: [] } }, /missing|not found/i],
+		[{ workspacePayload: { workspaces: [1, 2].map(() => ({ id: workspaceId, remote: { enabled: false } })) } }, /ambiguous/i],
+	]) {
+		const h = harness(options);
+		await assert.rejects(openPiSession(h.pi, h.ctx.cwd, { placement: "tab" }), error);
+		assert.deepEqual(h.created(), []);
 	}
 });
 
@@ -228,7 +323,7 @@ test("unverified remote-owned/missing placement and capabilities never dispatch 
 });
 
 test("tickets/session/cancel rechecked across cmux awaits; post-create changes are uncertain, never replayed", async () => {
-	for (const at of ["identify", "system.capabilities", "workspace.list", "surface.create"]) {
+	for (const at of ["tree", "system.capabilities", "workspace.list", "surface.create"]) {
 		let h; h = harness({ onExec: (_file, args) => { if (args.includes(at)) h.runtime.disconnect(); } }); h.ready();
 		await assert.rejects(openPiSession(h.pi, h.ctx.cwd, { placement: "tab" }), /changed|current|uncertain/);
 		assert.equal(h.created().length, at === "surface.create" ? 1 : 0);

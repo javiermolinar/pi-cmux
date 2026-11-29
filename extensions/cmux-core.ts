@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { basename, delimiter, dirname, resolve } from "node:path";
 import { uuid } from "../lib/orientation/state.ts";
+import { locateTerminal } from "../lib/orientation/navigation.ts";
 import { prepareLaunchCommand } from "../lib/launch-command.ts";
 
 const CMUX_TIMEOUT_MS = 5000;
@@ -291,6 +292,21 @@ export async function getCallerInfo(pi: ExtensionAPI, signal?: AbortSignal): Pro
 	};
 }
 
+/** A surface keeps its UUID when moved; launch-time workspace and pane coordinates do not. */
+export async function resolveLiveCaller(pi: ExtensionAPI, anchor = process.env.CMUX_SURFACE_ID): Promise<CmuxCallerContext> {
+	if (anchor === undefined) {
+		const identified = await getCallerInfo(pi);
+		if (!identified.ok) throw new Error(identified.error);
+		anchor = identified.caller.surface_id;
+	}
+	const surfaceId = uuid(anchor);
+	if (!surfaceId) throw new Error("Missing exact cmux caller surface UUID");
+	const tree = await execCmux(pi, ["--json", "--id-format", "both", "tree", "--all"]);
+	if (!tree.ok || tree.stdout.length > 5_000_000) throw new Error("Cannot verify cmux caller topology");
+	const { target, ...refs } = locateTerminal(parseJson(tree.stdout), surfaceId);
+	return { ...refs, window_id: target.windowId, workspace_id: target.workspaceId, pane_id: target.paneId, surface_id: surfaceId };
+}
+
 async function listPanes(pi: ExtensionAPI, workspaceRef: string): Promise<{ ok: true; panes: CmuxPaneInfo[] } | { ok: false; error: string }> {
 	const result = await execCmux(pi, ["--json", "list-panes", "--workspace", workspaceRef]);
 	if (!result.ok) {
@@ -456,18 +472,26 @@ export async function openCommandInNewWorkspace(
 	return { ok: true, workspaceRef, surfaceRef, source: callerResult.caller, created: createdIds(result.stdout) };
 }
 
-async function openLocalCommandSurface(
-	pi: ExtensionAPI, source: CmuxCallerContext, placement: SplitDirection | "tab", command: string,
+export async function openLocalCommandSurface(
+	pi: ExtensionAPI, caller: CmuxCallerContext, placement: SplitDirection | "tab", command: string,
 	options: OpenCommandInNewSplitOptions,
 ): Promise<CommandOpenResult> {
-	const windowId = uuid(source.window_id), workspaceId = uuid(source.workspace_id);
-	const surfaceId = uuid(source.surface_id), paneId = uuid(source.pane_id);
-	if (!windowId || !workspaceId || !surfaceId || !paneId) throw new Error("Local-only launch requires exact cmux caller UUIDs");
+	const surfaceId = uuid(caller.surface_id);
+	if (!surfaceId) throw new Error("Local-only launch requires an exact cmux caller surface UUID");
 	const method = placement === "tab" ? "surface.create" : "surface.split";
 	const caps = await execCmux(pi, ["--json", "rpc", "system.capabilities", "{}"]);
 	const methods = parseJson<{ methods?: unknown }>(caps.stdout)?.methods;
 	if (!caps.ok || caps.stdout.length > 1_048_576 || !Array.isArray(methods) || !methods.includes(method)) throw new Error("cmux local-context creation is unavailable; no launch attempted");
-	await options.beforeEffect?.(source);
+	const candidate = await resolveLiveCaller(pi, surfaceId);
+	await options.beforeEffect?.(candidate);
+	// Locality belongs to the workspace, not the pane. Follow a pane move
+	// within the verified workspace, but never carry locality to a new one.
+	const source = await resolveLiveCaller(pi, surfaceId);
+	if (source.window_id !== candidate.window_id || source.workspace_id !== candidate.workspace_id) {
+		throw new Error("cmux caller workspace changed during locality verification; no launch attempted");
+	}
+	const windowId = source.window_id, workspaceId = source.workspace_id, paneId = source.pane_id;
+	if (!windowId || !workspaceId || !paneId) throw new Error("Local-only launch requires exact cmux caller UUIDs");
 	options.checkLaunch?.();
 	// Long commands go through a private script so the socket request stays
 	// small and survives cmux 0.65.2's 4 KiB classification window (#21222).

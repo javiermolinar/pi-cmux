@@ -43,6 +43,6 @@ test("case-equivalent duplicate workspace rows are ambiguous, not a selectable f
 test("a different UUID or refs-only evidence cannot satisfy exact workspace locality", async () => {
 	for (const id of [ids.surface_id, refs.workspace_ref]) {
 		const pi = { async exec() { return success({ workspaces: [{ id, remote: { enabled: false } }] }); } };
-		await assert.rejects(assertLocalWorkspace(pi, { ...ids, ...refs }), /stale|ambiguous/);
+		await assert.rejects(assertLocalWorkspace(pi, { ...ids, ...refs }), /not found/);
 	}
 });
