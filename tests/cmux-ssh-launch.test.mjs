@@ -164,6 +164,45 @@ test("a caller lost between preflight and dispatch is not launched into its old 
 	assert.deepEqual(h.created(), []);
 });
 
+test("a move during capability discovery uses the new workspace's locality and pane", async () => {
+	const liveWindow = randomUUID(), liveWorkspace = randomUUID(), livePane = randomUUID();
+	const options = { windows: [callerWindow()], onExec(_file, args) {
+		if (args.includes("system.capabilities")) {
+			options.windows = [callerWindow(liveWindow, liveWorkspace, livePane)];
+			Object.assign(options, { liveWindow, liveWorkspace });
+		}
+	} };
+	const h = harness(options);
+	await openPiSession(h.pi, h.ctx.cwd, { placement: "tab" });
+	assert.deepEqual(h.created().map(({ args }) => JSON.parse(args.at(-1)).pane_id), [livePane]);
+	assert.deepEqual(h.calls.filter(({ args }) => args.includes("workspace.list"))
+		.map(({ args }) => JSON.parse(args.at(-1)).window_id), [windowId, liveWindow]);
+});
+
+test("dispatch follows a pane move but refuses a closed caller or unverified workspace after the final locality check", async () => {
+	const livePane = randomUUID();
+	for (const [windows, refusal] of [
+		[[callerWindow(windowId, workspaceId, livePane)], undefined],
+		[[], /closed or inaccessible/],
+		[[callerWindow(windowId, randomUUID(), livePane)], /workspace changed/i],
+	]) {
+		let dispatch = false;
+		const options = { windows: [callerWindow()], onExec(_file, args) {
+			if (args.includes("system.capabilities")) dispatch = true;
+			if (dispatch && args.includes("workspace.list")) options.windows = windows;
+		} };
+		const h = harness(options);
+		const result = openPiSession(h.pi, h.ctx.cwd, { placement: "tab" });
+		if (refusal) {
+			await assert.rejects(result, refusal);
+			assert.deepEqual(h.created(), []);
+		} else {
+			await result;
+			assert.deepEqual(h.created().map(({ args }) => JSON.parse(args.at(-1)).pane_id), [livePane]);
+		}
+	}
+});
+
 test("missing and ambiguous caller evidence refuse before creation", async () => {
 	for (const [options, error] of [
 		[{ windows: [] }, /closed|missing|not found/i],

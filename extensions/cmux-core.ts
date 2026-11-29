@@ -473,17 +473,25 @@ export async function openCommandInNewWorkspace(
 }
 
 export async function openLocalCommandSurface(
-	pi: ExtensionAPI, source: CmuxCallerContext, placement: SplitDirection | "tab", command: string,
+	pi: ExtensionAPI, caller: CmuxCallerContext, placement: SplitDirection | "tab", command: string,
 	options: OpenCommandInNewSplitOptions,
 ): Promise<CommandOpenResult> {
-	const windowId = uuid(source.window_id), workspaceId = uuid(source.workspace_id);
-	const surfaceId = uuid(source.surface_id), paneId = uuid(source.pane_id);
-	if (!windowId || !workspaceId || !surfaceId || !paneId) throw new Error("Local-only launch requires exact cmux caller UUIDs");
+	const surfaceId = uuid(caller.surface_id);
+	if (!surfaceId) throw new Error("Local-only launch requires an exact cmux caller surface UUID");
 	const method = placement === "tab" ? "surface.create" : "surface.split";
 	const caps = await execCmux(pi, ["--json", "rpc", "system.capabilities", "{}"]);
 	const methods = parseJson<{ methods?: unknown }>(caps.stdout)?.methods;
 	if (!caps.ok || caps.stdout.length > 1_048_576 || !Array.isArray(methods) || !methods.includes(method)) throw new Error("cmux local-context creation is unavailable; no launch attempted");
-	await options.beforeEffect?.(source);
+	const candidate = await resolveLiveCaller(pi, surfaceId);
+	await options.beforeEffect?.(candidate);
+	// Locality belongs to the workspace, not the pane. Follow a pane move
+	// within the verified workspace, but never carry locality to a new one.
+	const source = await resolveLiveCaller(pi, surfaceId);
+	if (source.window_id !== candidate.window_id || source.workspace_id !== candidate.workspace_id) {
+		throw new Error("cmux caller workspace changed during locality verification; no launch attempted");
+	}
+	const windowId = source.window_id, workspaceId = source.workspace_id, paneId = source.pane_id;
+	if (!windowId || !workspaceId || !paneId) throw new Error("Local-only launch requires exact cmux caller UUIDs");
 	options.checkLaunch?.();
 	// Long commands go through a private script so the socket request stays
 	// small and survives cmux 0.65.2's 4 KiB classification window (#21222).

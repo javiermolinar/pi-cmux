@@ -109,7 +109,7 @@ export async function openPiSession(pi: ExtensionAPI, cwd: string, options: PiLa
 		const result = placement === "workspace"
 			? await openCommandInNewWorkspace(pi, cwd, command, { title, workspaceTitle, focus, checkLaunch })
 			: caller
-				? await openLocalCommandSurface(pi, await resolveLiveCaller(pi, caller.surface_id), placement, command, {
+				? await openLocalCommandSurface(pi, caller, placement, command, {
 					...surfaceOptions, beforeEffect: source => assertLocalWorkspace(pi, source),
 				})
 				: placement === "tab" ? await openCommandInNewTab(pi, command, surfaceOptions)
